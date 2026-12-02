@@ -214,8 +214,9 @@ async def ask_rag(req: RagQueryRequest):
         
         if req.stream:
             async def blocked_stream():
+                blocked_token = f"[🛡️ SECURITY GUARDRAIL INTERCEPT: {guard_res.threat_level.upper()}]\n\n{refusal_msg}"
                 yield f"data: {json.dumps({'type': 'meta', 'contexts': [], 'confidence': 'low', 'model': active_model, 'provider': provider, 'security_alert': guard_res.flagged_categories, 'action': 'blocked'})}\n\n"
-                yield f"data: {json.dumps({'type': 'token', 'token': f'[🛡️ SECURITY GUARDRAIL INTERCEPT: {guard_res.threat_level.upper()}]\n\n{refusal_msg}'})}\n\n"
+                yield f"data: {json.dumps({'type': 'token', 'token': blocked_token})}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'latency_ms': round((time.perf_counter() - t0) * 1000, 1), 'model': active_model, 'provider': provider})}\n\n"
             return StreamingResponse(blocked_stream(), media_type="text/event-stream")
 

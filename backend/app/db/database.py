@@ -13,13 +13,13 @@ def is_postgres() -> bool:
     global _USE_POSTGRES
     if _USE_POSTGRES is not None:
         return _USE_POSTGRES
-    url = (settings.DATABASE_URL or "").strip()
+    url = (settings.DATABASE_URL or "").strip().strip('"').strip("'")
     return url.startswith("postgres://") or url.startswith("postgresql://")
 
 def _get_pg_connection():
     import psycopg2
     from psycopg2.extras import RealDictCursor
-    raw_url = (settings.DATABASE_URL or "").strip()
+    raw_url = (settings.DATABASE_URL or "").strip().strip('"').strip("'")
     if raw_url.startswith("postgres://"):
         raw_url = "postgresql://" + raw_url[len("postgres://"):]
     
@@ -42,8 +42,9 @@ def _get_sqlite_connection():
     db_dir = os.path.dirname(db_path)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 def _init_sqlite_tables():
@@ -214,8 +215,7 @@ def _sync_get_all_documents() -> List[Dict[str, Any]]:
                     out = []
                     for r in rows:
                         d = dict(r)
-                        if d.get("created_at"):
-                            d["created_at"] = str(d["created_at"])
+                        d["created_at"] = str(d["created_at"]) if d.get("created_at") is not None else ""
                         out.append(d)
                     return out
         except Exception as e:
@@ -228,7 +228,12 @@ def _sync_get_all_documents() -> List[Dict[str, Any]]:
             "SELECT id, title, substr(raw_text, 1, 120) as preview, chunk_count, created_at FROM documents ORDER BY id DESC"
         )
         rows = cursor.fetchall()
-        return [dict(row) for row in rows]
+        out = []
+        for row in rows:
+            d = dict(row)
+            d["created_at"] = str(d["created_at"]) if d.get("created_at") is not None else ""
+            out.append(d)
+        return out
 
 async def get_all_documents() -> List[Dict[str, Any]]:
     return await asyncio.to_thread(_sync_get_all_documents)

@@ -1,7 +1,9 @@
+import os
 import re
 import math
 import time
 import asyncio
+import threading
 import numpy as np
 from typing import List, Dict, Any, Tuple, Optional
 from collections import Counter
@@ -10,12 +12,42 @@ from app.db.database import get_all_chunks, insert_chunk, insert_document
 from app.engine.vector_engine import HNSWIndex, get_dist_fn
 
 # Optional Enterprise Neural Cross-Encoder (FlashRank TinyBERT from 8-Hour Marathon)
+# Initialized lazily via get_flashrank_ranker() so server startup / port binding never blocks on model download.
 try:
     from flashrank import Ranker, RerankRequest
-    flashrank_ranker = Ranker(model_name="ms-marco-TinyBERT-L-2-v2")
 except Exception as e:
-    print(f"[FlashRank] Neural model not loaded: {e}. Using custom contextual cross-encoder.")
-    flashrank_ranker = None
+    print(f"[FlashRank] Package import unavailable: {e}. Using custom contextual cross-encoder.")
+    Ranker = None
+    RerankRequest = None
+
+flashrank_ranker = None
+_flashrank_lock = threading.Lock()
+_flashrank_init_attempted = False
+
+
+def get_flashrank_ranker():
+    """Lazily initialize and cache the FlashRank Ranker in a thread-safe manner."""
+    global flashrank_ranker, _flashrank_init_attempted
+    if flashrank_ranker is not None:
+        return flashrank_ranker
+    if _flashrank_init_attempted or Ranker is None:
+        return None
+    if os.getenv("DISABLE_FLASHRANK", "").strip().lower() in ("1", "true", "yes"):
+        _flashrank_init_attempted = True
+        return None
+
+    with _flashrank_lock:
+        if flashrank_ranker is not None:
+            return flashrank_ranker
+        if _flashrank_init_attempted:
+            return None
+        _flashrank_init_attempted = True
+        try:
+            flashrank_ranker = Ranker(model_name="ms-marco-TinyBERT-L-2-v2")
+        except Exception as e:
+            print(f"[FlashRank] Neural model not loaded: {e}. Using custom contextual cross-encoder.")
+            flashrank_ranker = None
+        return flashrank_ranker
 
 def recursive_chunk_text(text: str, chunk_size: int = 350, overlap: int = 50) -> List[str]:
     """
@@ -274,13 +306,14 @@ class AdvancedRAGPipeline:
         Enterprise Neural Cross-Encoder Re-Ranking via FlashRank (ms-marco-TinyBERT-L-2-v2).
         Runs quantized ONNX transformer inference locally.
         """
-        if not flashrank_ranker or not candidates:
+        ranker = get_flashrank_ranker()
+        if not ranker or RerankRequest is None or not candidates:
             return self.contextual_rerank(query, candidates)
 
         passages = [{"id": str(c["id"]), "text": c["text"], "meta": c} for c in candidates]
         try:
             req = RerankRequest(query=query, passages=passages)
-            results = flashrank_ranker.rerank(req)
+            results = ranker.rerank(req)
 
             reranked = []
             for item in results:
@@ -300,7 +333,7 @@ class AdvancedRAGPipeline:
         Combines our high-speed mathematical cross-encoder with FlashRank neural cross-encoder.
         """
         manual = self.contextual_rerank(query, candidates)
-        if not flashrank_ranker:
+        if not get_flashrank_ranker():
             return manual
 
         flash = self.flashrank_rerank(query, candidates)
@@ -390,6 +423,7 @@ class AdvancedRAGPipeline:
             for score, chunk_id in fused[:max(k * 3, 12)]:
                 if chunk_id in self.chunks_cache:
                     c = dict(self.chunks_cache[chunk_id])
+                    c.pop("embedding", None)
                     c["distance"] = round(d_map.get(chunk_id, 0.45), 4)
                     c["rrf_score"] = round(score, 5)
                     candidates.append(c)
@@ -397,6 +431,7 @@ class AdvancedRAGPipeline:
             for dist, chunk_id in dense_hits:
                 if chunk_id in self.chunks_cache:
                     c = dict(self.chunks_cache[chunk_id])
+                    c.pop("embedding", None)
                     c["distance"] = round(dist, 4)
                     candidates.append(c)
 
@@ -406,9 +441,9 @@ class AdvancedRAGPipeline:
         # 5. Re-Ranking (Contextual vs FlashRank vs Ensemble)
         if use_rerank and candidates:
             if rerank_mode == "flashrank":
-                final_hits = self.flashrank_rerank(question, candidates)[:k]
+                final_hits = (await asyncio.to_thread(self.flashrank_rerank, question, candidates))[:k]
             elif rerank_mode == "ensemble":
-                final_hits = self.ensemble_rerank(question, candidates)[:k]
+                final_hits = (await asyncio.to_thread(self.ensemble_rerank, question, candidates))[:k]
             else:
                 final_hits = self.contextual_rerank(question, candidates)[:k]
         else:
@@ -440,7 +475,7 @@ class AdvancedRAGPipeline:
 
         # 2. Evaluate FlashRank Neural Cross-Encoder Speed
         t0 = time.perf_counter()
-        flash_results = self.flashrank_rerank(query, chunks)
+        flash_results = await asyncio.to_thread(self.flashrank_rerank, query, chunks)
         t_flash_us = round((time.perf_counter() - t0) * 1_000_000, 2)
 
         # 3. Evaluate Top-K Agreement (Spearman / Top-K Overlap)
@@ -470,7 +505,7 @@ class AdvancedRAGPipeline:
                 {"id": c["id"], "title": c["title"], "score": c.get("flashrank_score", 0.0)}
                 for c in flash_results[:3]
             ],
-            "isFlashrankAvailable": bool(flashrank_ranker is not None)
+            "isFlashrankAvailable": bool(get_flashrank_ranker() is not None)
         }
 
 rag_pipeline = AdvancedRAGPipeline()

@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -5,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.api.endpoints import router as api_router
 from app.db.database import init_db, get_doc_count
-from app.rag.advanced_rag import rag_pipeline
+from app.rag.advanced_rag import rag_pipeline, get_flashrank_ranker
 
 SAMPLE_DOC = """
 Vector databases are specialized storage engines designed to manage, index, and query high-dimensional embeddings efficiently.
@@ -24,7 +25,13 @@ async def lifespan(app: FastAPI):
         await rag_pipeline.ingest_document("Vector Database & HNSW Architecture", SAMPLE_DOC, "systems")
     else:
         await rag_pipeline.reload_index()
-    yield
+    # Warm up FlashRank in background after startup so port binding /health is immediate
+    warmup_task = asyncio.create_task(asyncio.to_thread(get_flashrank_ranker))
+    try:
+        yield
+    finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
